@@ -59,6 +59,7 @@ pub struct ExecutionResults {
     pub reg_snapshots: Option<Vec<RegSnapshot>>,
     pub cpi_decode_trace: Option<Vec<CpiDecodeEntry>>,
     pub trace_context: Option<TraceContext>,
+    pub final_state: Option<crate::FinalState>,
 }
 pub struct ExecutionTraces {
     pub syscall_trace: Option<Vec<SyscallTrace>>,

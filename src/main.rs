@@ -194,6 +194,11 @@ struct AccountData {
     #[serde(rename = "rentEpoch")]
     rent_epoch: u64,
 }
+#[derive(Serialize)]
+pub struct FinalState {
+    pub registers: [u64; 12],            // Final state of r0-r10 + pc
+    pub accounts: Vec<(usize, Vec<u8>)>, // Final account index -> data
+}
 
 // ---------------------------------------------------------------------------
 // JSON output types
@@ -201,6 +206,7 @@ struct AccountData {
 
 #[derive(Serialize)]
 struct SyscallTrace {
+    insn_index: usize,
     pc: u64,
     name: String,
     args: [u64; 5],
@@ -211,6 +217,7 @@ struct SyscallTrace {
 
 #[derive(Serialize)]
 struct MemTrace {
+    insn_index: usize,
     pc: u64,
     op: &'static str,
     size: u8,
@@ -238,6 +245,7 @@ struct InsnTrace {
     dst_val_before: u64,
     dst_val_after: u64,
     src_val: u64,
+    r10_after: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     branch_taken: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,6 +282,7 @@ struct Output {
     compute_units_consumed: u64,
     logs: Vec<String>,
     error: Option<String>,
+    final_state: Option<FinalState>,
     //8 results
     #[serde(skip_serializing_if = "Option::is_none")]
     syscall_trace: Option<Vec<SyscallTrace>>,
@@ -334,6 +343,7 @@ fn main() {
                 diff_result: None,
                 insn_desc: None,
                 trace_context: None,
+                final_state: None,
             };
             if tui_mode {
                 let _ = tui::launch_tui(output);
@@ -479,6 +489,12 @@ fn build_memory_mapping<'a>(
         accounts: accounts_info,
         ix_data_len,
         program_id_offset: instruction_data_offset + ix_data_len,
+        initial_registers: {
+            let mut regs = [0; 11];
+            regs[1] = ebpf::MM_INPUT_START;
+            regs[10] = ebpf::MM_STACK_START + stack_size as u64;
+            regs
+        },
     };
     Ok((
         stack_data,
@@ -490,73 +506,91 @@ fn build_memory_mapping<'a>(
     ))
 }
 
-fn extract_traces(cli: &Cli, vm: &solana_sbpf::vm::EbpfVm<InvokeContext>) -> ExecutionTraces {
-    let syscall_trace = if cli.trace_syscalls {
-        Some(
-            vm.syscall_trace
-                .iter()
-                .map(|e| SyscallTrace {
-                    pc: e.pc,
-                    name: e.name.clone(),
-                    args: e.args,
-                    result: e.result,
-                    function_pc: e.function_pc,
-                    call_depth: e.call_depth,
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
+fn extract_traces(
+    cli: &Cli,
+    vm: &solana_sbpf::vm::EbpfVm<InvokeContext>,
+    stack_size: usize,
+) -> ExecutionTraces {
+    // 1. Correlate Syscalls
+    let mut syscall_trace = None;
+    if cli.trace_syscalls {
+        // We need to map syscalls to instruction indices.
+        // Since vm.syscall_trace is flat, we can just search the insn_trace
+        let mut mapped = Vec::new();
+        for e in &vm.syscall_trace {
+            // Find the matching instruction index (naive but works since traces are chronological)
+            let insn_index = vm.insn_trace.iter().position(|i| i.pc == e.pc).unwrap_or(0);
+            mapped.push(SyscallTrace {
+                insn_index,
+                pc: e.pc,
+                name: e.name.clone(),
+                args: e.args,
+                result: e.result,
+                function_pc: e.function_pc,
+                call_depth: e.call_depth,
+            });
+        }
+        syscall_trace = Some(mapped);
+    }
 
-    let mem_trace = if cli.trace_mem {
-        Some(
-            vm.mem_trace
-                .iter()
-                .map(|e| MemTrace {
-                    pc: e.pc,
-                    op: if e.is_store { "store" } else { "load" },
-                    size: e.size,
-                    vm_addr: e.vm_addr,
-                    value: e.value,
-                    account_idx: e.account_idx,
-                    account_offset: e.account_offset,
-                    function_pc: e.function_pc,
-                    call_depth: e.call_depth,
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
+    // 2. Correlate Memory Accesses
+    let mut mem_trace = None;
+    if cli.trace_mem {
+        let mut mapped = Vec::new();
+        for e in &vm.mem_trace {
+            let insn_index = vm.insn_trace.iter().position(|i| i.pc == e.pc).unwrap_or(0);
+            mapped.push(MemTrace {
+                insn_index,
+                pc: e.pc,
+                op: if e.is_store { "store" } else { "load" },
+                size: e.size,
+                vm_addr: e.vm_addr,
+                value: e.value,
+                account_idx: e.account_idx,
+                account_offset: e.account_offset,
+                function_pc: e.function_pc,
+                call_depth: e.call_depth,
+            });
+        }
+        mem_trace = Some(mapped);
+    }
 
-    let insn_trace = if cli.trace_insn.is_some() {
-        Some(
-            vm.insn_trace
-                .iter()
-                .map(|e| InsnTrace {
-                    pc: e.pc,
-                    opcode: e.opcode,
-                    opcode_name: e.opcode_name,
-                    category: e.category,
-                    is_imm: e.is_imm,
-                    dst: e.dst,
-                    src: e.src,
-                    imm: e.imm,
-                    off: e.off,
-                    dst_val_before: e.dst_val_before,
-                    dst_val_after: e.dst_val_after,
-                    src_val: e.src_val,
-                    branch_taken: e.branch_taken,
-                    branch_target: e.branch_target,
-                    function_pc: e.function_pc,
-                    call_depth: e.call_depth,
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
+    // 3. Instructions (Track r10 implicit changes)
+    let mut insn_trace = None;
+    if cli.trace_insn.is_some() {
+        let mut current_r10 = ebpf::MM_STACK_START + stack_size as u64;
+        let mut mapped = Vec::new();
+
+        for e in &vm.insn_trace {
+            // SBPF ISA: call/exit implicitly bump/restore the stack pointer
+            if e.opcode_name == "call" || e.opcode_name == "callx" {
+                current_r10 += 4096; // Default stack frame size
+            } else if e.opcode_name == "exit" {
+                current_r10 -= 4096;
+            }
+
+            mapped.push(InsnTrace {
+                pc: e.pc,
+                opcode: e.opcode,
+                opcode_name: e.opcode_name,
+                category: e.category,
+                is_imm: e.is_imm,
+                dst: e.dst,
+                src: e.src,
+                imm: e.imm,
+                off: e.off,
+                dst_val_before: e.dst_val_before,
+                dst_val_after: e.dst_val_after,
+                src_val: e.src_val,
+                r10_after: current_r10,
+                branch_taken: e.branch_taken,
+                branch_target: e.branch_target,
+                function_pc: e.function_pc,
+                call_depth: e.call_depth,
+            });
+        }
+        insn_trace = Some(mapped);
+    }
 
     let mem_dump_results = if !cli.dump_mem_at_pc.is_empty() {
         Some(
@@ -770,8 +804,9 @@ pub struct TraceContext {
     pub param_bytes: Vec<u8>, // The serialized metadata + IX data
     pub accounts: Vec<AccountTraceInfo>,
     pub ix_data_offset: usize,
-    pub ix_data_len: usize,       // ADD THIS
-    pub program_id_offset: usize, // ADD THIS
+    pub ix_data_len: usize,
+    pub program_id_offset: usize,
+    pub initial_registers: [u64; 11],
 }
 #[derive(Serialize)]
 pub struct AccountTraceInfo {
@@ -901,8 +936,10 @@ fn execute(
         &mut invoke_context,
         executable_ref.get_config().stack_size(),
     );
+    // In main.rs inside execute()
     vm.registers[1] = MM_INPUT_START;
-    vm.registers[2] = instruction_data_offset as u64;
+
+    //  vm.registers[2] = MM_INPUT_START + instruction_data_offset as u64;
 
     let mut call_frames = solana_program_runtime::vm::MEMORY_POOL
         .with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
@@ -913,17 +950,38 @@ fn execute(
         &mut solana_sbpf::vm::ExecutionMode::Interpreted,
         &mut call_frames,
     );
-
+    let stack_size = executable.get_config().stack_size();
     // --- CRITICAL STEP: Extract traces BEFORE dropping `vm` ---
-    // We map the internal VM trace buffers into our owned structs.
-    let traces = extract_traces(cli, &vm);
-    // Now it is safe to let `vm`, `invoke_context`, and `transaction_context` drop.
-    //
+    let traces = extract_traces(cli, &vm, stack_size);
+    let mut final_regs = [0u64; 12];
+    final_regs.copy_from_slice(&vm.registers[0..12]);
+
     // Drop VM before accessing invoke_context
     drop(vm);
+    // --- CAPTURE FINAL ACCOUNTS ---
+    let mut final_accounts = Vec::new();
+    if let Ok(ix_ctx) = invoke_context
+        .transaction_context
+        .get_current_instruction_context()
+    {
+        for i in 0..ix_ctx.get_number_of_instruction_accounts() {
+            if let Ok(acc) = ix_ctx.try_borrow_instruction_account(i) {
+                final_accounts.push((i as usize, acc.get_data().to_vec()));
+            }
+        }
+    }
 
+    let final_state = FinalState {
+        registers: final_regs,
+        accounts: final_accounts,
+    };
     // Keep parameter_bytes alive until after VM execution
     drop(parameter_bytes);
+
+    // FIX BUG 2: Explicitly drop invoke_context here.
+    // This ensures the MemoryMapping is destroyed before _stack_data
+    // and _heap_data are dropped at the end of this function.
+    drop(invoke_context);
     //build the desc for for insc trace
     let mut insn_desc = Vec::new();
     for insn_trace in traces.insn_trace.as_ref().unwrap() {
@@ -955,6 +1013,7 @@ fn execute(
         reg_snapshots: traces.reg_snapshots,
         cpi_decode_trace: traces.cpi_decode_trace,
         trace_context: Some(trace_context),
+        final_state: Some(final_state),
     });
 }
 fn collect_output(cli: &Cli, exec_results: ExecutionResults) -> Result<Output> {
@@ -996,6 +1055,7 @@ fn collect_output(cli: &Cli, exec_results: ExecutionResults) -> Result<Output> {
             data_flow,
             diff_result,
             trace_context,
+            final_state: exec_results.final_state,
         }),
         solana_sbpf::error::ProgramResult::Ok(return_code) => Ok(Output {
             success: true,
@@ -1013,6 +1073,7 @@ fn collect_output(cli: &Cli, exec_results: ExecutionResults) -> Result<Output> {
             data_flow,
             diff_result,
             trace_context,
+            final_state: exec_results.final_state,
         }),
         solana_sbpf::error::ProgramResult::Err(e) => Ok(Output {
             success: false,
@@ -1030,6 +1091,7 @@ fn collect_output(cli: &Cli, exec_results: ExecutionResults) -> Result<Output> {
             data_flow,
             diff_result,
             trace_context,
+            final_state: exec_results.final_state,
         }),
     }
 }

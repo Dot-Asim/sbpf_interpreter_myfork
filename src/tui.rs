@@ -218,12 +218,13 @@ impl App {
 
         // INITIALIZE THE NEW FIELDS
         let vmem = VirtualMemory::new(&trace_ctx);
-
+        let mut initial_regs = [0; 11];
+        initial_regs.copy_from_slice(&trace_ctx.initial_registers);
         let mut app = Self {
             trace_data,
             trace_ctx, // Save context
             insn_index: 0,
-            registers: [0; 11],
+            registers: initial_regs,
             mem_trace: mems,
             sys_trace: syss,
             step_mem_indices,
@@ -347,9 +348,17 @@ impl App {
     }
     fn update_registers_forward(&mut self) {
         if let Some(insn) = self.current_insn() {
-            if (insn.dst as usize) < 11 {
-                self.registers[insn.dst as usize] = insn.dst_val_after;
+            // 1. Extract the values we need first
+            let dst = insn.dst as usize;
+            let dst_val_after = insn.dst_val_after;
+            let r10_after = insn.r10_after;
+
+            // 2. Now we can safely mutate self.registers
+            if dst < 11 {
+                self.registers[dst] = dst_val_after;
             }
+            // Perfectly track r10 without guessing frame sizes!
+            self.registers[10] = r10_after;
         }
     }
     pub fn next(&mut self) {
@@ -391,12 +400,17 @@ impl App {
     }
     fn recalculate_registers(&mut self) {
         self.registers = [0; 11];
+        self.registers
+            .copy_from_slice(&self.trace_ctx.initial_registers);
+
         if let Some(insns) = &self.trace_data.insn_trace {
             for i in 0..=self.insn_index {
                 let insn = &insns[i];
                 if (insn.dst as usize) < 11 {
                     self.registers[insn.dst as usize] = insn.dst_val_after;
                 }
+                // Use the pre-calculated r10 state
+                self.registers[10] = insn.r10_after;
             }
         }
     }
@@ -449,19 +463,17 @@ fn run_app<B: ratatui::backend::Backend>(
             if key.kind == KeyEventKind::Press {
                 match key.code {
                     KeyCode::Char('s') => {
-                        // Force view to Stack
                         app.active_view = ActiveView::Stack;
-                        app.mem_scroll = 0; // Reset first
+                        app.mem_scroll = 0;
 
-                        let sp = app.registers[10]; // r10 = frame/stack pointer
+                        let sp = app.registers[10];
                         let stack_base = app.vmem.stack.vm_start;
                         let len = app.vmem.stack.data.len() as u64;
-                        // If SP is within our tracked stack bounds, center it on the screen
+
                         if sp >= stack_base && sp < stack_base + len {
                             let offset = (sp - stack_base) as usize;
-                            // center SP: half the visible window, in bytes (16 bytes per row)
                             let half_window = app.mem_viewport_rows.saturating_mul(16) / 2;
-                            app.mem_scroll = offset.saturating_sub(half_window) & !15; // keep row-aligned
+                            app.mem_scroll = offset.saturating_sub(half_window) & !15;
                         }
                     }
                     KeyCode::Tab => {
